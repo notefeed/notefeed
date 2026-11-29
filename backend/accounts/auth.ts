@@ -8,9 +8,8 @@ import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
 import { username } from "better-auth/plugins";
-import { DISABLED_PATHS, oauthPlugins } from "sesamcp/mcp";
+import { DISABLED_PATHS, dropUnreadableKeys, oauthPlugins } from "sesamcp/mcp";
 import { getMigrations } from "better-auth/db/migration";
-import { symmetricDecrypt } from "better-auth/crypto";
 import { createHmac } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -150,24 +149,6 @@ async function findOrMakeInstanceUser(auth: Auth, fp: string): Promise<string> {
   return (await ctx.internalAdapter.createUser({ email, name: "", emailVerified: true }, { method: "admin" })).id;
 }
 
-// Better Auth's signing keys are sealed with its secret, which notefeed derives from NOTEFEED_SECRET and the instance password: after
-// either changed, the stored ones can't be opened and every token request would fail. They are dropped then, and the next token made
-// with a new key; the tokens signed with the old ones end with them, as a changed secret signs everyone out.
-async function dropUnreadableKeys(auth: Auth): Promise<void> {
-  const ctx = await auth.$context;
-  const keys = await ctx.adapter.findMany<{ privateKey: string }>({ model: "jwks" });
-  for (const k of keys) {
-    const opens = await symmetricDecrypt({ key: ctx.secretConfig, data: JSON.parse(k.privateKey) as string }).then(
-      () => true,
-      () => false,
-    );
-    if (opens) continue;
-    await ctx.adapter.deleteMany({ model: "jwks", where: [] });
-    betterAuthLog.warn({}, "signing keys sealed with an earlier secret dropped; MCP clients sign in again");
-    return;
-  }
-}
-
 // Creates or updates Better Auth's tables; nothing while accounts are off (no file is made). The settings were checked at start-up
 // (mode.ts, checkAccessSettings).
 export async function migrateAccounts(): Promise<void> {
@@ -175,7 +156,8 @@ export async function migrateAccounts(): Promise<void> {
   if (!auth) return;
   const { runMigrations } = await getMigrations(auth.options);
   await runMigrations();
-  await dropUnreadableKeys(auth);
+  // The keys are sealed with a secret derived from NOTEFEED_SECRET and the instance password: after either changed they go, and every client's tokens with them.
+  if (await dropUnreadableKeys(auth)) betterAuthLog.warn({}, "signing keys sealed with an earlier secret dropped; MCP clients sign in again");
   if (!accountsOn()) return void (await instanceUser(auth)); // after a password change: the old clients go now, not at their next call
   await (await import("./subscriptions")).migrateSubscriptions(); // the license's subscriptions, notefeed's own table (#391)
 }
