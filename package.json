@@ -23,6 +23,7 @@
   "dependencies": {
     "@better-auth/api-key": "1.7.23",
     "@better-auth/cimd": "1.7.23",
+    "@better-auth/core": "1.7.23",
     "@better-auth/mcp": "1.7.23",
     "@better-auth/oauth-provider": "1.7.23",
     "@better-auth/passkey": "1.7.23",
@@ -32,10 +33,10 @@
     "@modelcontextprotocol/server": "2.4.0",
     "aws4fetch": "^1.0.20",
     "better-auth": "1.7.23",
-    "better-sqlite3": "^13.0.3",
+    "better-sqlite3": "13.0.3",
     "creem": "1.13.0",
     "jose": "6.2.17",
-    "kysely": "^0.29.8",
+    "kysely": "0.29.8",
     "lucide-react": "^1.70.0",
     "mdast-util-from-markdown": "^2.1.0",
     "mermaid": "12.3.0",
@@ -51,10 +52,11 @@
     "remark-gfm": "^4.0.1",
     "remark-parse": "^11.0.0",
     "remark-rehype": "^11.1.2",
+    "sesamcp": "https://github.com/Marceltov/sesamcp/releases/download/v0.2.0/sesamcp-0.2.0.tgz",
     "sharp": "0.35.5",
     "unified": "^11.0.5",
     "yaml": "^2.9.1",
-    "zod": "^4.6.7"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "0.99.0",

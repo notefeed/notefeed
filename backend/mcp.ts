@@ -3,7 +3,8 @@ import { changeUnits, licenseOf, startCheckout } from "./licenseflow";
 import { licensingOn, requireLicensesSold } from "./licensing";
 import { AccountLicenseJson } from "./http/schemas";
 import { checkNoteMeta, noteFieldSchemas, type NoteMeta } from "./notefields";
-import { McpServer, createMcpHandler, type AuthInfo } from "@modelcontextprotocol/server";
+import { authenticate, defineTool, mcpAs, refuse, type Refused, type Tool } from "sesamcp/mcp";
+import type { ContentBlock } from "@modelcontextprotocol/server";
 import * as z from "zod";
 import { bearerOf, checkBearer, locked, safeEqual } from "./auth";
 import { config } from "./config";
@@ -24,8 +25,6 @@ import { feedJson, licensesJson } from "./http/api";
 import { ownerFile } from "./http/files";
 import { accountName, instanceUser, oauthAuth, stillAllowed, type Auth } from "./accounts/auth";
 import { accountsOn } from "./accounts/mode";
-import { requireMcpAuth } from "@better-auth/mcp";
-import type { JWTPayload } from "jose";
 import { FeedJson, FreeTierJson, LicensesJson } from "./http/schemas";
 import { clientIp } from "./limits";
 import { runningVersion } from "./version";
@@ -52,7 +51,7 @@ import {
 } from "./posting";
 import { withUploads } from "./uploads";
 import { getStoredSettings } from "./feedsettings";
-import { atomPath, feedPath, imagePath, mcpResource, publicUrl, rssPath, uploadPath } from "./urls";
+import { atomPath, feedPath, imagePath, publicUrl, rssPath, uploadPath } from "./urls";
 
 const log = logger("mcp");
 const SECRET_NOTE = "The feed name works like a password: anyone who knows it can read and post. Don't repeat it in replies.";
@@ -151,32 +150,24 @@ async function withSources<T>(
 
 const NoteFull = NoteSummary.extend({ content: z.string().optional() }); // the text of a text type; a picture has none
 
-// What to tell the user or do next, worked out from what the call did (#357): in every tool's result, where a client that drops
-// the tool descriptions still sees it.
-const GUIDANCE = z.array(z.string()).describe("What to tell the user or do next, worked out from what this call did: short instructions, in order");
-const NoteOut = NoteFull.extend({ guidance: GUIDANCE });
-const Deleted = z.object({ deleted: z.literal(true), guidance: GUIDANCE });
+const Deleted = z.object({ deleted: z.literal(true) });
 
-// A tool result: the body as structured content and, for clients that only read text, as JSON text.
-const ok = <T extends object>(body: T) => ({ structuredContent: body, content: [{ type: "text" as const, text: JSON.stringify(body) }] });
-
-// NotefeedErrors are refusals the model can read. The SDK turns any other throw into a tool error carrying its
-// message (an ENOENT would leak a path), so those are logged here and the client only gets "internal error".
-function guard<A, R>(f: (args: A) => Promise<R>) {
-  return async (args: A) => {
+// NotefeedErrors are refusals the model can read; any other throw is logged here, and Sesamcp tells the client "internal error".
+const guard =
+  <A, R>(f: (args: A) => Promise<R>) =>
+  async (args: A): Promise<R | Refused> => {
     try {
       return await f(args);
     } catch (e) {
-      if (e instanceof NotefeedError) return { isError: true as const, content: [{ type: "text" as const, text: e.message }] };
+      if (e instanceof NotefeedError) return refuse(e.message);
       log.error({ err: e }, "tool failed");
-      return { isError: true as const, content: [{ type: "text" as const, text: "internal error" }] };
+      throw e;
     }
   };
-}
 
 // Every tool declares all four hints, as booleans: directories such as OpenAI's refuse a tool that leaves one out. Only get_licenses
 // reaches beyond this notefeed: its plans come from the payment provider.
-function server(h: Headers, account: string | undefined): McpServer {
+function toolsFor(h: Headers, account: string | undefined): Tool[] {
   // `account`: the one the client signed in as (#390, ADR 0062), from its Better Auth access token, checked by the gate on every
   // request; else none. Its sender name is its identity provider's (a number account has none).
   const sender = async () => (account ? await accountName(account) : undefined);
@@ -206,7 +197,8 @@ function server(h: Headers, account: string | undefined): McpServer {
   };
   const state = (n: Note) => ({ draft: isDraft(n), scheduled: isScheduled(n), date: n.date.toISOString() });
   const feedGuidance = (f: z.infer<typeof FeedJson>) => ({ readUrl: f.read_url, protected: f.protected, yours: f.yours, freeTier: f.free_tier });
-  const s = new McpServer({ name: "notefeed", version: runningVersion().version }); // the instance's version (#306)
+  const tools: Tool[] = [];
+  let image: ContentBlock | undefined; // get_note's picture; the tools are made for one request
 
   // One file as a note: the type must be accepted and the bytes must be what it says (postNote checks that); a picture is size-limited.
   const postBytes = async (feed: string, f: Bytes & NoteMeta, password: string | undefined) => {
@@ -218,11 +210,11 @@ function server(h: Headers, account: string | undefined): McpServer {
   };
   const fileUrl = (readId: string | null, file: string) => (readId ? base + imagePath(readId, file) : "");
 
-  s.registerTool(
-    "post_note",
-    {
+  tools.push(
+    defineTool({
+      name: "post_note",
       description: `Post a markdown note to a feed; the feed is created by its first note; a password given then protects the feed for good, and is refused on a feed that already exists. attachments are pictures posted with the note, each as a note of its own: write ![](name) in the markdown where one goes (a name with spaces as ![](<name with spaces>) or ![](name%20with%20spaces); a title after it is fine; an attachment the text never refers to is added at the end); all or nothing, a refusal posts nothing. ${PICTURES} ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         markdown: z.string(),
         ...noteFieldSchemas(["title", "sender", "name", "tags", "language", "date", "draft"], "post"),
@@ -260,7 +252,7 @@ function server(h: Headers, account: string | undefined): McpServer {
           )
           .optional(),
       }),
-      outputSchema: z.object({
+      output: z.object({
         id: z.string(),
         url: z.string(),
         feed_url: z.string(),
@@ -268,93 +260,92 @@ function server(h: Headers, account: string | undefined): McpServer {
         atom_url: z.string().nullable(),
         draft: DRAFT_OUT,
         attachments: z.array(z.object({ id: z.string(), file: z.string(), url: z.string() })),
-        guidance: GUIDANCE,
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    guard(async ({ feed, markdown, title, sender: given, name, password, tags, language, date, draft, read_id, attachments = [] }) => {
-      // The bytes are checked here (base64, an upload's type); the rest of the checks are postWithPictures's.
-      const existed = await hasFeed(feed); // only for the guidance: whether this post created the feed
-      const {
-        note,
-        readId,
-        pictures: stored,
-      } = await withSources(
-        feed,
-        attachments,
-        (i) => `attachment "${safeName(attachments[i].name)}"`,
-        (url, type) => fetchSource(feed, clientIp(h), { password, account }, url, type),
-        async (files) =>
-          postWithPictures(
-            feed,
-            clientIp(h),
-            async () => ({
-              text: markdown,
-              pictures: files.map((f, i) => ({ name: attachments[i].name, body: f.body, mediaType: f.mediaType, alt: attachments[i].alt })),
-              title,
-              sender: given,
-              name,
-              tags,
-              language,
-              date,
-              draft,
-              password,
-              readId: read_id,
-            }),
-            { password, account },
-            await sender(),
-          ),
-      );
-      const feedUrl = base + feedPath(feed);
-      const url = `${feedUrl}/${note.id}`;
-      const readUrl = readId && base + rssPath(readId);
-      return ok({
-        id: note.id,
-        url,
-        feed_url: feedUrl,
-        read_url: readUrl,
-        atom_url: readId && base + atomPath(readId),
-        ...(note.draft && { draft: true as const }),
-        attachments: stored.map((p) => ({ id: p.id, file: p.file, url: fileUrl(readId, p.file) })),
-        guidance: next.afterPost({ ...state(note), url, readUrl, created: !existed, attachments: stored.length }),
-      });
+      handle: guard(async ({ feed, markdown, title, sender: given, name, password, tags, language, date, draft, read_id, attachments = [] }) => {
+        // The bytes are checked here (base64, an upload's type); the rest of the checks are postWithPictures's.
+        const existed = await hasFeed(feed); // only for the guidance: whether this post created the feed
+        const {
+          note,
+          readId,
+          pictures: stored,
+        } = await withSources(
+          feed,
+          attachments,
+          (i) => `attachment "${safeName(attachments[i].name)}"`,
+          (url, type) => fetchSource(feed, clientIp(h), { password, account }, url, type),
+          async (files) =>
+            postWithPictures(
+              feed,
+              clientIp(h),
+              async () => ({
+                text: markdown,
+                pictures: files.map((f, i) => ({ name: attachments[i].name, body: f.body, mediaType: f.mediaType, alt: attachments[i].alt })),
+                title,
+                sender: given,
+                name,
+                tags,
+                language,
+                date,
+                draft,
+                password,
+                readId: read_id,
+              }),
+              { password, account },
+              await sender(),
+            ),
+        );
+        const feedUrl = base + feedPath(feed);
+        const url = `${feedUrl}/${note.id}`;
+        const readUrl = readId && base + rssPath(readId);
+        return {
+          id: note.id,
+          url,
+          feed_url: feedUrl,
+          read_url: readUrl,
+          atom_url: readId && base + atomPath(readId),
+          ...(note.draft && { draft: true as const }),
+          attachments: stored.map((p) => ({ id: p.id, file: p.file, url: fileUrl(readId, p.file) })),
+          guidance: next.afterPost({ ...state(note), url, readUrl, created: !existed, attachments: stored.length }),
+        };
+      }),
     }),
   );
 
-  s.registerTool(
-    "list_notes",
-    {
+  tools.push(
+    defineTool({
+      name: "list_notes",
       description: `List a feed's notes, newest first, without their content. Pass the returned next as before for the next page. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         limit: z.number().int().min(1).max(100).default(20),
         before: z.string().optional(),
         tag: z.string().optional().describe("Only notes carrying this tag"),
         password,
       }),
-      outputSchema: z.object({ notes: z.array(NoteSummary), next: z.string().nullable(), guidance: GUIDANCE }),
+      output: z.object({ notes: z.array(NoteSummary), next: z.string().nullable() }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed, limit, before, tag, password }) => {
-      await checkAccess(feed, password);
-      const found = await listNotes(feed, limit + 1, before, tag?.toLowerCase(), undefined, true); // one extra: is there a next page?
-      const shown = found.slice(0, limit);
-      const nextId = found.length > limit ? shown[shown.length - 1].id : null;
-      const guidance = next.afterList({
-        next: nextId,
-        drafts: shown.filter((n) => isDraft(n)).length,
-        scheduled: shown.filter((n) => isScheduled(n)).length,
-        shown: shown.length,
-      });
-      return ok({ notes: shown.map((n) => summary(feed, n)), next: nextId, guidance });
+      handle: guard(async ({ feed, limit, before, tag, password }) => {
+        await checkAccess(feed, password);
+        const found = await listNotes(feed, limit + 1, before, tag?.toLowerCase(), undefined, true); // one extra: is there a next page?
+        const shown = found.slice(0, limit);
+        const nextId = found.length > limit ? shown[shown.length - 1].id : null;
+        const guidance = next.afterList({
+          next: nextId,
+          drafts: shown.filter((n) => isDraft(n)).length,
+          scheduled: shown.filter((n) => isScheduled(n)).length,
+          shown: shown.length,
+        });
+        return { notes: shown.map((n) => summary(feed, n)), next: nextId, guidance };
+      }),
     }),
   );
 
-  s.registerTool(
-    "get_note",
-    {
+  tools.push(
+    defineTool({
+      name: "get_note",
       description: `Get one note with its content (the text of a text note; a picture has none: its URL is public once readers may see it, and with picture true the picture itself comes along, also a draft's or a scheduled note's, which the URL does not serve yet). ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         id: z.string(),
         picture: z
@@ -363,68 +354,69 @@ function server(h: Headers, account: string | undefined): McpServer {
           .describe("true: a picture note's image comes along as an image, so a draft's pictures can be checked before it goes out. Ignored for a text note"),
         password,
       }),
-      outputSchema: NoteOut,
+      output: NoteFull,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed, id, picture, password }) => {
-      await checkAccess(feed, password);
-      await refuseRemovedNote(feed, id);
-      const note = await getNote(feed, id);
-      if (!note) throw new NotFoundError("no such note");
-      const result = ok({ ...summary(feed, note), ...(note.content !== undefined && { content: note.content }), guidance: next.afterGetNote(state(note)) });
-      if (!picture || !note.type.startsWith("image/")) return result;
-      // The owner's view of the file (#349): drafts and scheduled notes too.
-      const file = await ownerFile(feed, note.file, null, "throw");
-      if (file.status !== 200) throw new NotFoundError("no such note");
-      const data = Buffer.from(await file.arrayBuffer()).toString("base64");
-      return { ...result, content: [...result.content, { type: "image" as const, data, mimeType: note.type }] };
+      handle: guard(async ({ feed, id, picture, password }) => {
+        await checkAccess(feed, password);
+        await refuseRemovedNote(feed, id);
+        const note = await getNote(feed, id);
+        if (!note) throw new NotFoundError("no such note");
+        const result = { ...summary(feed, note), ...(note.content !== undefined && { content: note.content }), guidance: next.afterGetNote(state(note)) };
+        if (!picture || !note.type.startsWith("image/")) return result;
+        // The owner's view of the file (#349): drafts and scheduled notes too.
+        const file = await ownerFile(feed, note.file, null, "throw");
+        if (file.status !== 200) throw new NotFoundError("no such note");
+        image = { type: "image", data: Buffer.from(await file.arrayBuffer()).toString("base64"), mimeType: note.type };
+        return result;
+      }),
+      content: async () => (image ? [image] : []),
     }),
   );
 
-  s.registerTool(
-    "edit_note",
-    {
+  tools.push(
+    defineTool({
+      name: "edit_note",
       description: `Replace a note's markdown, set its title, its tags, its language, its date or whether it is a draft, or any of them (an empty title removes it: the title follows the text again; an empty language removes it; tags replace the whole list, an empty one removes them; a future date schedules the note; draft false publishes a draft, draft true hides a note from readers again); its id stays. At least one of markdown, title, sender, tags, language, date and draft. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         id: z.string(),
         markdown: z.string().optional(),
         ...noteFieldSchemas(["title", "sender", "tags", "language", "date", "draft"], "edit"),
         password,
       }),
-      outputSchema: NoteOut,
+      output: NoteFull,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed, id, markdown, password, ...fields }) => {
-      const meta = fields;
-      const metaGiven = Object.values(meta).some((v) => v !== undefined);
-      if (markdown === undefined && !metaGiven)
-        throw new InvalidBodyError("nothing to change: send markdown, title, sender, tags, language, date, draft or several");
-      checkNoteMeta(meta); // before the content is replaced: a bad value must not leave a half edit
-      let note =
-        markdown === undefined
-          ? undefined
-          : await editContent(feed, id, clientIp(h), async () => ({ body: new TextEncoder().encode(markdown), mediaType: "text/markdown" }), {
-              password,
-              account,
-            });
-      if (metaGiven) note = await editMeta(feed, id, clientIp(h), async () => meta, { password, account });
-      const edited = summary(feed, note!);
-      return ok({ ...edited, ...(note!.content !== undefined && { content: note!.content }), guidance: next.afterEdit({ ...state(note!), url: edited.url }) });
+      handle: guard(async ({ feed, id, markdown, password, ...fields }) => {
+        const meta = fields;
+        const metaGiven = Object.values(meta).some((v) => v !== undefined);
+        if (markdown === undefined && !metaGiven)
+          throw new InvalidBodyError("nothing to change: send markdown, title, sender, tags, language, date, draft or several");
+        checkNoteMeta(meta); // before the content is replaced: a bad value must not leave a half edit
+        let note =
+          markdown === undefined
+            ? undefined
+            : await editContent(feed, id, clientIp(h), async () => ({ body: new TextEncoder().encode(markdown), mediaType: "text/markdown" }), {
+                password,
+                account,
+              });
+        if (metaGiven) note = await editMeta(feed, id, clientIp(h), async () => meta, { password, account });
+        const edited = summary(feed, note!);
+        return { ...edited, ...(note!.content !== undefined && { content: note!.content }), guidance: next.afterEdit({ ...state(note!), url: edited.url }) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "delete_note",
-    {
+  tools.push(
+    defineTool({
+      name: "delete_note",
       description: `Permanently delete a note. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({ feed, id: z.string(), password }),
-      outputSchema: Deleted,
+      input: z.object({ feed, id: z.string(), password }),
+      output: Deleted,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed, id, password }) => {
-      await deleteNote(feed, id, clientIp(h), { password, account });
-      return ok({ deleted: true as const, guidance: next.afterDeleteNote() });
+      handle: guard(async ({ feed, id, password }) => {
+        await deleteNote(feed, id, clientIp(h), { password, account });
+        return { deleted: true as const, guidance: next.afterDeleteNote() };
+      }),
     }),
   );
 
@@ -436,45 +428,44 @@ function server(h: Headers, account: string | undefined): McpServer {
       .object(FreeTierJson.shape)
       .nullable()
       .describe(FeedJson.shape.free_tier.description ?? ""),
-    guidance: GUIDANCE,
   });
 
-  s.registerTool(
-    "get_feed",
-    {
+  tools.push(
+    defineTool({
+      name: "get_feed",
       description: `Get a feed's title, description, title image, whether it is protected, its read link (null while it has no notes), whether readers see who posted, and, on a free feed where licenses are sold, its notes against the free cap. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({ feed, password }),
-      outputSchema: FeedOut,
+      input: z.object({ feed, password }),
+      output: FeedOut,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed, password }) => {
-      await checkAccess(feed, password);
-      if (!(await hasFeed(feed))) throw new NotFoundError("no such feed");
-      const f = await feedJson(feed, h, account);
-      return ok({ ...f, guidance: next.afterFeed(feedGuidance(f)) });
+      handle: guard(async ({ feed, password }) => {
+        await checkAccess(feed, password);
+        if (!(await hasFeed(feed))) throw new NotFoundError("no such feed");
+        const f = await feedJson(feed, h, account);
+        return { ...f, guidance: next.afterFeed(feedGuidance(f)) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "get_licenses",
-    {
+  tools.push(
+    defineTool({
+      name: "get_licenses",
       description:
         "Only on an instance that sells licenses. What a license costs (plans, amounts in cents, per feed), the license page (buy_url) and where an account manages its license (manage_url, the account page). A license belongs to an account: buy_license buys one for this client's account, get_license shows it, update_feed's licensed puts one of its feeds under it.",
-      inputSchema: z.object({}),
-      outputSchema: z.object({ ...LicensesJson.shape, guidance: GUIDANCE }),
+      input: z.object({}),
+      output: z.object({ ...LicensesJson.shape }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    guard(async () => {
-      const l = await licensesJson(h);
-      return ok({ ...l, guidance: next.afterLicenses(l) });
+      handle: guard(async () => {
+        const l = await licensesJson(h);
+        return { ...l, guidance: next.afterLicenses(l) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "update_feed",
-    {
+  tools.push(
+    defineTool({
+      name: "update_feed",
       description: `Change a feed's settings; whatever is left out stays as it is, and at least one is needed. title (at most 100 characters) and description (at most 500) are one line each (control and text-direction override characters are refused); an empty title shows the feed's name. image is the file name upload_image returned for this feed (the title image), empty to remove it. read_id gives the feed another read link (3 to 64 characters of a-z, 0-9, - and _; empty for a random one): the old link stops showing this feed and may later show another one, relative image links in notes follow, full URLs do not. name renames the feed, last: everything goes with it, the answer is the feed under its new name, and the old name stops working at once (a later post to it creates a new feed); a reserved feed keeps its name. licensed, only on an instance that sells licenses and for the feed's owner: puts the feed under the account's license (true) or takes it off (false); it is applied first. new_password sets the feed's password: on a protected feed it changes it (password is the current one); an open feed takes it without one, which claims the feed (its name was all that protected it). From then on every call for the feed needs the new password; the read link stays open. The feed must exist. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         title: z.string().optional(),
         description: z.string().optional(),
@@ -501,55 +492,55 @@ function server(h: Headers, account: string | undefined): McpServer {
         new_password: z.string().optional().describe("The feed's new password: 1 to 256 printable ASCII characters, with no space at the start or end."),
         password,
       }),
-      outputSchema: FeedOut,
+      output: FeedOut,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed, title, description, image, read_id, name, sender_name, licensed, new_password, password }) => {
-      const settings =
-        title !== undefined || description !== undefined || image !== undefined || read_id !== undefined || name !== undefined || sender_name !== undefined;
-      if (!settings && licensed === undefined && new_password === undefined)
-        throw new InvalidBodyError("nothing to change: send title, description, image, read_id, name, sender_name, licensed, new_password or several");
-      const ip = clientIp(h);
-      const readIdBefore = read_id === undefined ? undefined : (await feedJson(feed, h, account).catch(() => undefined))?.read_url;
-      // First, so a key that is refused changes nothing else (#247); the license may be what the new password needs.
-      if (licensed !== undefined) await setFeedCovered(feed, ip, licensed, { password, account });
-      if (new_password !== undefined) {
-        assertFeed(feed); // a reserved name must not reach the lookup
-        await changePassword(feed, password ?? "", new_password, ip);
-      }
-      // From here on the feed's password is the new one.
-      const access = { password: new_password ?? password, account };
-      let now = feed;
-      if (settings) {
-        now = (
-          await updateFeed(
-            feed,
-            ip,
-            async () => {
-              const stored = await getStoredSettings(feed); // after the password check: what is left out stays
-              return { title: title ?? stored.title, description: description ?? stored.description, image, readId: read_id, name, senderName: sender_name };
-            },
-            access,
-          )
-        ).feed;
-      }
-      const f = await feedJson(now, h, account);
-      const guidance = next.afterUpdate({
-        ...feedGuidance(f),
-        name: now !== feed ? now : undefined,
-        readIdChanged: read_id !== undefined && f.read_url !== readIdBefore,
-        newPassword: new_password !== undefined,
-        license: licensed === undefined ? undefined : licensed ? "on" : "off",
-      });
-      return ok({ ...f, guidance });
+      handle: guard(async ({ feed, title, description, image, read_id, name, sender_name, licensed, new_password, password }) => {
+        const settings =
+          title !== undefined || description !== undefined || image !== undefined || read_id !== undefined || name !== undefined || sender_name !== undefined;
+        if (!settings && licensed === undefined && new_password === undefined)
+          throw new InvalidBodyError("nothing to change: send title, description, image, read_id, name, sender_name, licensed, new_password or several");
+        const ip = clientIp(h);
+        const readIdBefore = read_id === undefined ? undefined : (await feedJson(feed, h, account).catch(() => undefined))?.read_url;
+        // First, so a key that is refused changes nothing else (#247); the license may be what the new password needs.
+        if (licensed !== undefined) await setFeedCovered(feed, ip, licensed, { password, account });
+        if (new_password !== undefined) {
+          assertFeed(feed); // a reserved name must not reach the lookup
+          await changePassword(feed, password ?? "", new_password, ip);
+        }
+        // From here on the feed's password is the new one.
+        const access = { password: new_password ?? password, account };
+        let now = feed;
+        if (settings) {
+          now = (
+            await updateFeed(
+              feed,
+              ip,
+              async () => {
+                const stored = await getStoredSettings(feed); // after the password check: what is left out stays
+                return { title: title ?? stored.title, description: description ?? stored.description, image, readId: read_id, name, senderName: sender_name };
+              },
+              access,
+            )
+          ).feed;
+        }
+        const f = await feedJson(now, h, account);
+        const guidance = next.afterUpdate({
+          ...feedGuidance(f),
+          name: now !== feed ? now : undefined,
+          readIdChanged: read_id !== undefined && f.read_url !== readIdBefore,
+          newPassword: new_password !== undefined,
+          license: licensed === undefined ? undefined : licensed ? "on" : "off",
+        });
+        return { ...f, guidance };
+      }),
     }),
   );
 
-  s.registerTool(
-    "create_feed",
-    {
+  tools.push(
+    defineTool({
+      name: "create_feed",
       description: `Create a feed without posting a note, to reserve its name (feeds are otherwise created by their first note). password protects it from its first moment; read_id gives it that read link. Where licenses are sold, it needs this client's account with a unit of its license free, and goes under it. A feed that exists is refused. Set its title and description afterwards with update_feed. ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         password: z
           .string()
@@ -557,70 +548,70 @@ function server(h: Headers, account: string | undefined): McpServer {
           .describe("A password for the new feed: 1 to 256 printable ASCII characters, with no space at the start or end. Left out: an open feed."),
         read_id: z.string().optional().describe("The read id to give the feed (3 to 64 characters of a-z, 0-9, - and _); left out: a random one."),
       }),
-      outputSchema: FeedOut,
+      output: FeedOut,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed, password, read_id }) => {
-      await createFeed(feed, clientIp(h), { password, readId: read_id }, account);
-      const f = await feedJson(feed, h, account);
-      return ok({ ...f, guidance: next.afterCreate(feedGuidance(f)) });
+      handle: guard(async ({ feed, password, read_id }) => {
+        await createFeed(feed, clientIp(h), { password, readId: read_id }, account);
+        const f = await feedJson(feed, h, account);
+        return { ...f, guidance: next.afterCreate(feedGuidance(f)) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "get_license",
-    {
+  tools.push(
+    defineTool({
+      name: "get_license",
       description:
         "Only on an instance that sells licenses: the license of the account this client signed in as. Its subscriptions (units, period, end), how many feeds they cover together, the feeds put under it and those it covers now.",
-      inputSchema: z.object({}),
-      outputSchema: z.object({ ...AccountLicenseJson.shape, guidance: GUIDANCE }),
+      input: z.object({}),
+      output: z.object({ ...AccountLicenseJson.shape }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async () => {
-      requireLicensesSold();
-      const l = await licenseOf(needAccount());
-      return ok({ ...l, guidance: next.afterLicense(l) });
+      handle: guard(async () => {
+        requireLicensesSold();
+        const l = await licenseOf(needAccount());
+        return { ...l, guidance: next.afterLicense(l) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "buy_license",
-    {
+  tools.push(
+    defineTool({
+      name: "buy_license",
       description:
         "Only on an instance that sells licenses: a checkout at the payment provider for units feeds (1 to 100) per period (month, or year where sold), for this client's account. Returns the URL for the person to open and pay at; a new subscription is on the account once paid.",
-      inputSchema: z.object({
+      input: z.object({
         period: z.enum(["month", "year"]).optional().describe("Default month"),
         units: z.number().int().optional().describe("How many feeds, 1 to 100; default 1"),
       }),
-      outputSchema: z.object({ url: z.string(), guidance: GUIDANCE }),
+      output: z.object({ url: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    guard(async ({ period, units }) => {
-      const { url } = await startCheckout(needAccount(), period ?? "month", units ?? 1);
-      return ok({ url, guidance: next.afterCheckout() });
+      handle: guard(async ({ period, units }) => {
+        const { url } = await startCheckout(needAccount(), period ?? "month", units ?? 1);
+        return { url, guidance: next.afterCheckout() };
+      }),
     }),
   );
 
-  s.registerTool(
-    "change_license_units",
-    {
+  tools.push(
+    defineTool({
+      name: "change_license_units",
       description:
         "Change how many feeds one of the account's subscriptions covers (its id from get_license): raising charges the difference now; lowering takes effect without a refund and goes no lower than the feeds under the license allow (take one off with update_feed's licensed false first).",
-      inputSchema: z.object({ id: z.string().describe("The subscription's id"), units: z.number().int().describe("The new number, 1 to 100") }),
-      outputSchema: z.object({ changed: z.literal(true), guidance: GUIDANCE }),
+      input: z.object({ id: z.string().describe("The subscription's id"), units: z.number().int().describe("The new number, 1 to 100") }),
+      output: z.object({ changed: z.literal(true) }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    guard(async ({ id, units }) => {
-      await changeUnits(needAccount(), id, units);
-      return ok({ changed: true as const, guidance: next.afterUnits() });
+      handle: guard(async ({ id, units }) => {
+        await changeUnits(needAccount(), id, units);
+        return { changed: true as const, guidance: next.afterUnits() };
+      }),
     }),
   );
 
-  s.registerTool(
-    "set_feed_image",
-    {
+  tools.push(
+    defineTool({
+      name: "set_feed_image",
       description: `Set the feed's title image, shown in its header: the image as base64 in data with its media type in type (image/png, image/jpeg, image/gif or image/webp), as upload_id from create_upload, or as source_url, a public https URL notefeed fetches. It is the feed's own image, in no list (timeline, RSS, counts), so it is no post; a previous one set this way is deleted. To remove the title image, use update_feed with image "". To use a picture already posted, use update_feed's image instead. ${PICTURES} ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         type: z.string().optional().describe("The image's media type. Needed with data; an upload has its own, a source_url the site's"),
         data: DATA("The image's bytes"),
@@ -628,80 +619,79 @@ function server(h: Headers, account: string | undefined): McpServer {
         source_url: SOURCE_URL,
         password,
       }),
-      outputSchema: FeedOut,
+      output: FeedOut,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    },
-    guard(async ({ feed, type, data, upload_id, source_url, password }) => {
-      assertFeed(feed);
-      await withSources(
-        feed,
-        [{ type, data, upload_id, source_url }],
-        () => "the image",
-        (url, t) => fetchSource(feed, clientIp(h), { password, account }, url, t),
-        async ([{ body, mediaType }]) => {
-          const parsed = parseMediaType(mediaType);
-          if (parsed?.type.name !== "image") throw new UnsupportedTypeError("a title image must be an image");
-          if (body.length > config.maxImageBytes()) throw new ImageTooLargeError();
-          if (!body.length) throw new UnsupportedTypeError("data is empty");
-          await setFeedImage(feed, clientIp(h), async () => ({ body, mediaType: parsed.mediaType }), { password, account });
-        },
-      );
-      return ok({ ...(await feedJson(feed, h, account)), guidance: next.afterSetImage() });
+      handle: guard(async ({ feed, type, data, upload_id, source_url, password }) => {
+        assertFeed(feed);
+        await withSources(
+          feed,
+          [{ type, data, upload_id, source_url }],
+          () => "the image",
+          (url, t) => fetchSource(feed, clientIp(h), { password, account }, url, t),
+          async ([{ body, mediaType }]) => {
+            const parsed = parseMediaType(mediaType);
+            if (parsed?.type.name !== "image") throw new UnsupportedTypeError("a title image must be an image");
+            if (body.length > config.maxImageBytes()) throw new ImageTooLargeError();
+            if (!body.length) throw new UnsupportedTypeError("data is empty");
+            await setFeedImage(feed, clientIp(h), async () => ({ body, mediaType: parsed.mediaType }), { password, account });
+          },
+        );
+        return { ...(await feedJson(feed, h, account)), guidance: next.afterSetImage() };
+      }),
     }),
   );
 
-  s.registerTool(
-    "delete_feed",
-    {
+  tools.push(
+    defineTool({
+      name: "delete_feed",
       description: `Permanently delete a feed with all its notes, settings, password and read link. There is no undo. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({ feed, password }),
-      outputSchema: Deleted,
+      input: z.object({ feed, password }),
+      output: Deleted,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed, password }) => {
-      await deleteFeed(feed, clientIp(h), { password, account });
-      return ok({ deleted: true as const, guidance: next.afterDeleteFeed() });
+      handle: guard(async ({ feed, password }) => {
+        await deleteFeed(feed, clientIp(h), { password, account });
+        return { deleted: true as const, guidance: next.afterDeleteFeed() };
+      }),
     }),
   );
 
-  s.registerTool(
-    "create_upload",
-    {
+  tools.push(
+    defineTool({
+      name: "create_upload",
       description: `Make a short-lived URL to send one file to from a shell (curl -T), so its bytes never pass through the conversation; then post it with upload_id in post_file, a post_note attachment or set_feed_image. Use it for any picture: base64 in data costs every byte. type is the file's media type: ${ACCEPTED_TYPES}. size, if given, is what the file must have. Made for this feed with its access, like a post; the URL itself carries no name or password. ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         type: z.string().describe("The file's media type"),
         size: z.number().int().positive().optional().describe("The file's size in bytes, if known: the upload then takes exactly that"),
         password,
       }),
-      outputSchema: z.object({
+      output: z.object({
         upload_id: z.string(),
         upload_url: z.string().describe("Takes one PUT of the raw bytes, no other auth. Secret until it expires"),
         expires_at: z.string(),
         max_bytes: z.number().int(),
-        guidance: GUIDANCE,
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed, type, size, password }) => {
-      const u = await createUpload(feed, clientIp(h), { password, account }, type, size);
-      const url = base + uploadPath(u.token);
-      const expires = u.expires.toISOString();
-      return ok({
-        upload_id: u.id,
-        upload_url: url,
-        expires_at: expires,
-        max_bytes: u.maxBytes,
-        guidance: next.afterCreateUpload({ url, id: u.id, expires, maxBytes: u.maxBytes }),
-      });
+      handle: guard(async ({ feed, type, size, password }) => {
+        const u = await createUpload(feed, clientIp(h), { password, account }, type, size);
+        const url = base + uploadPath(u.token);
+        const expires = u.expires.toISOString();
+        return {
+          upload_id: u.id,
+          upload_url: url,
+          expires_at: expires,
+          max_bytes: u.maxBytes,
+          guidance: next.afterCreateUpload({ url, id: u.id, expires, maxBytes: u.maxBytes }),
+        };
+      }),
     }),
   );
 
-  s.registerTool(
-    "post_file",
-    {
+  tools.push(
+    defineTool({
+      name: "post_file",
       description: `Post a file as a note: as base64 in data with its media type in type (${ACCEPTED_TYPES}), as upload_id from create_upload, which keeps the bytes out of the conversation (best for a picture), or as source_url, a public https URL notefeed fetches. Nothing is guessed: the data must be what type says (an image has its format's signature, markdown is UTF-8). The feed is created by its first note. Returns the note's id, its file name and its public URL (public like the feed's read link). ${PICTURES} ${PROTECTED} ${SECRET_NOTE}`,
-      inputSchema: z.object({
+      input: z.object({
         feed,
         type: z.string().optional().describe("The file's media type. Needed with data; an upload has its own, a source_url the site's"),
         data: DATA("The file's bytes"),
@@ -710,166 +700,179 @@ function server(h: Headers, account: string | undefined): McpServer {
         ...noteFieldSchemas(["title", "sender", "alt", "name", "tags", "language", "date", "draft"], "post"),
         password,
       }),
-      outputSchema: z.object({ id: z.string(), file: z.string(), url: z.string(), draft: DRAFT_OUT, guidance: GUIDANCE }),
+      output: z.object({ id: z.string(), file: z.string(), url: z.string(), draft: DRAFT_OUT }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    guard(async ({ feed, type, data, upload_id, source_url, password, ...meta }) => {
-      assertFeed(feed);
-      const { note, readId } = await withSources(
-        feed,
-        [{ type, data, upload_id, source_url }],
-        () => "the file",
-        (url, t) => fetchSource(feed, clientIp(h), { password, account }, url, t),
-        ([f]) => postBytes(feed, { ...f, ...meta }, password),
-      );
-      const url = fileUrl(readId, note.file);
-      return ok({ id: note.id, file: note.file, url, ...(note.draft && { draft: true as const }), guidance: next.afterPostFile({ ...state(note), url }) });
+      handle: guard(async ({ feed, type, data, upload_id, source_url, password, ...meta }) => {
+        assertFeed(feed);
+        const { note, readId } = await withSources(
+          feed,
+          [{ type, data, upload_id, source_url }],
+          () => "the file",
+          (url, t) => fetchSource(feed, clientIp(h), { password, account }, url, t),
+          ([f]) => postBytes(feed, { ...f, ...meta }, password),
+        );
+        const url = fileUrl(readId, note.file);
+        return { id: note.id, file: note.file, url, ...(note.draft && { draft: true as const }), guidance: next.afterPostFile({ ...state(note), url }) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "list_feeds",
-    {
+  tools.push(
+    defineTool({
+      name: "list_feeds",
       description:
         "The feeds of the account this client signed in as (its own: it created or claimed them). Needs a client signed in with an account (accounts on).",
-      inputSchema: z.object({}),
-      outputSchema: z.object({ feeds: z.array(z.string()), guidance: GUIDANCE }),
+      input: z.object({}),
+      output: z.object({ feeds: z.array(z.string()) }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async () => {
-      const feeds = await ownedFeeds(needAccount());
-      return ok({ feeds, guidance: next.afterListFeeds(feeds.length) });
+      handle: guard(async () => {
+        const feeds = await ownedFeeds(needAccount());
+        return { feeds, guidance: next.afterListFeeds(feeds.length) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "claim_feed",
-    {
+  tools.push(
+    defineTool({
+      name: "claim_feed",
       description:
         "Make a feed the account's own: then only the account manages its feed passwords, renames and deletes it. A protected feed: give one of its passwords, which keeps working as its first, named 'Feed password'. An open feed: give the password it gets now. A feed with an owner can't be claimed.",
-      inputSchema: z.object({ feed, password: z.string().describe("A protected feed's password, or an open feed's new one") }),
-      outputSchema: z.object({ claimed: z.literal(true), guidance: GUIDANCE }),
+      input: z.object({ feed, password: z.string().describe("A protected feed's password, or an open feed's new one") }),
+      output: z.object({ claimed: z.literal(true) }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed: name, password: given }) => {
-      assertFeed(name);
-      await claimFeed(name, needAccount(), given, clientIp(h));
-      return ok({ claimed: true as const, guidance: next.afterClaim() });
+      handle: guard(async ({ feed: name, password: given }) => {
+        assertFeed(name);
+        await claimFeed(name, needAccount(), given, clientIp(h));
+        return { claimed: true as const, guidance: next.afterClaim() };
+      }),
     }),
   );
 
-  s.registerTool(
-    "list_feed_passwords",
-    {
+  tools.push(
+    defineTool({
+      name: "list_feed_passwords",
       description: "An owned feed's passwords: their names, ids and when they were added, never the passwords. Only for the feed's owner.",
-      inputSchema: z.object({ feed }),
-      outputSchema: z.object({ passwords: z.array(z.object({ id: z.string(), name: z.string(), created: z.string().nullable() })), guidance: GUIDANCE }),
+      input: z.object({ feed }),
+      output: z.object({ passwords: z.array(z.object({ id: z.string(), name: z.string(), created: z.string().nullable() })) }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async ({ feed: name }) => {
-      assertFeed(name);
-      const passwords = await listFeedPasswords(name, needAccount());
-      return ok({ passwords, guidance: next.afterListFeedPasswords(passwords.length) });
+      handle: guard(async ({ feed: name }) => {
+        assertFeed(name);
+        const passwords = await listFeedPasswords(name, needAccount());
+        return { passwords, guidance: next.afterListFeedPasswords(passwords.length) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "add_feed_password",
-    {
+  tools.push(
+    defineTool({
+      name: "add_feed_password",
       description:
         'Add a named password to an owned feed, for one person or script ("blog script", "Anna"); it is generated and returned only this once, and revoked on its own. Only for the feed\'s owner; where licenses are sold, the feed needs one.',
-      inputSchema: z.object({ feed, name: z.string().describe("What it is for: one line, 1 to 50 characters") }),
-      outputSchema: z.object({ id: z.string(), name: z.string(), password: z.string(), guidance: GUIDANCE }),
+      input: z.object({ feed, name: z.string().describe("What it is for: one line, 1 to 50 characters") }),
+      output: z.object({ id: z.string(), name: z.string(), password: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed: name, name: label }) => {
-      assertFeed(name);
-      const added = await addFeedPassword(name, needAccount(), label);
-      return ok({ id: added.id, name: added.name, password: added.password, guidance: next.afterAddSecret("feed password") });
+      handle: guard(async ({ feed: name, name: label }) => {
+        assertFeed(name);
+        const added = await addFeedPassword(name, needAccount(), label);
+        return { id: added.id, name: added.name, password: added.password, guidance: next.afterAddSecret("feed password") };
+      }),
     }),
   );
 
-  s.registerTool(
-    "revoke_feed_password",
-    {
+  tools.push(
+    defineTool({
+      name: "revoke_feed_password",
       description:
         "Revoke one of an owned feed's passwords by its id: it, and every browser unlocked with it, stops working at once. Only for the feed's owner.",
-      inputSchema: z.object({ feed, id: z.string().describe("The password's id, from list_feed_passwords") }),
-      outputSchema: z.object({ revoked: z.literal(true), guidance: GUIDANCE }),
+      input: z.object({ feed, id: z.string().describe("The password's id, from list_feed_passwords") }),
+      output: z.object({ revoked: z.literal(true) }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ feed: name, id }) => {
-      assertFeed(name);
-      await revokeFeedPassword(name, needAccount(), id);
-      return ok({ revoked: true as const, guidance: next.afterRevoke("feed password") });
+      handle: guard(async ({ feed: name, id }) => {
+        assertFeed(name);
+        await revokeFeedPassword(name, needAccount(), id);
+        return { revoked: true as const, guidance: next.afterRevoke("feed password") };
+      }),
     }),
   );
 
-  s.registerTool(
-    "create_account_token",
-    {
+  tools.push(
+    defineTool({
+      name: "create_account_token",
       description:
         "Make an account token: for a script that acts as the whole account over the REST API (Authorization: Bearer <token>), never over MCP. scope read only reads; read+write (default) does everything the account may. Returned only this once.",
-      inputSchema: z.object({
+      input: z.object({
         name: z.string().describe("What it is for: one line, 1 to 50 characters"),
         scope: z.enum(["read", "read+write"]).optional().describe("Default read+write"),
         days: z.number().int().optional().describe("How long it works, 1 to 365; default 90"),
       }),
-      outputSchema: z.object({ id: z.string(), token: z.string(), expires_at: z.string().nullable(), guidance: GUIDANCE }),
+      output: z.object({ id: z.string(), token: z.string(), expires_at: z.string().nullable() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ name, scope, days }) => {
-      const t = await createAccountToken(needAccount(), name, scope ?? "read+write", days);
-      return ok({ id: t.id, token: t.token, expires_at: t.expiresAt, guidance: next.afterAddSecret("account token") });
+      handle: guard(async ({ name, scope, days }) => {
+        const t = await createAccountToken(needAccount(), name, scope ?? "read+write", days);
+        return { id: t.id, token: t.token, expires_at: t.expiresAt, guidance: next.afterAddSecret("account token") };
+      }),
     }),
   );
 
-  s.registerTool(
-    "list_account_tokens",
-    {
+  tools.push(
+    defineTool({
+      name: "list_account_tokens",
       description: "The account's tokens: names, scopes, ends and last use, never the tokens.",
-      inputSchema: z.object({}),
-      outputSchema: z.object({
+      input: z.object({}),
+      output: z.object({
         tokens: z.array(z.object({ id: z.string(), name: z.string(), scope: z.string(), expires_at: z.string().nullable(), last_used: z.string().nullable() })),
-        guidance: GUIDANCE,
       }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    guard(async () => {
-      const tokens = (await listAccountTokens(needAccount())).map((t) => ({
-        id: t.id,
-        name: t.name,
-        scope: t.scope,
-        expires_at: t.expiresAt,
-        last_used: t.lastUsed,
-      }));
-      return ok({ tokens, guidance: next.afterListTokens(tokens.length) });
+      handle: guard(async () => {
+        const tokens = (await listAccountTokens(needAccount())).map((t) => ({
+          id: t.id,
+          name: t.name,
+          scope: t.scope,
+          expires_at: t.expiresAt,
+          last_used: t.lastUsed,
+        }));
+        return { tokens, guidance: next.afterListTokens(tokens.length) };
+      }),
     }),
   );
 
-  s.registerTool(
-    "revoke_account_token",
-    {
+  tools.push(
+    defineTool({
+      name: "revoke_account_token",
       description: "Revoke one of the account's tokens by its id; it stops working at once.",
-      inputSchema: z.object({ id: z.string().describe("The token's id, from list_account_tokens") }),
-      outputSchema: z.object({ revoked: z.literal(true), guidance: GUIDANCE }),
+      input: z.object({ id: z.string().describe("The token's id, from list_account_tokens") }),
+      output: z.object({ revoked: z.literal(true) }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    guard(async ({ id }) => {
-      await revokeAccountToken(needAccount(), id);
-      return ok({ revoked: true as const, guidance: next.afterRevoke("account token") });
+      handle: guard(async ({ id }) => {
+        await revokeAccountToken(needAccount(), id);
+        return { revoked: true as const, guidance: next.afterRevoke("account token") };
+      }),
     }),
   );
-  return s;
+  return tools;
 }
 
-// The SDK's default of 4 MiB would refuse a valid 3 MB picture (base64 is a third larger). Pictures are sent full size and shrunk here
-// (ADR 0049), so a call takes what Next's proxy passes on: several full-size photos in base64.
-// "auto" answers with one JSON body unless a tool emits mid-call notifications, which ours never do.
-const handler = createMcpHandler(({ requestInfo, authInfo }) => server(requestInfo!.headers, authInfo?.extra?.account as string | undefined), {
-  legacy: "reject",
-  maxRequestBodySize: MAX_REQUEST_BYTES,
-});
+// The client's account, if it signed in as one; a caller without one (an open instance, the instance password) is no one.
+type Caller = { account?: string };
+
+// The tools are made per request, for its headers and account. Pictures are sent full size and shrunk here (ADR 0049), so a call takes
+// what Next's proxy passes on: several full-size photos in base64.
+const answer = (req: Request, auth: Auth | undefined, { account }: Caller): Promise<Response> =>
+  mcpAs(
+    req,
+    {
+      // Without an OAuth server nothing here asks it: only `authenticate` does.
+      auth: auth as Auth,
+      signIn: { baseUrl: publicUrl(req.headers) },
+      person: async () => null,
+      tools: toolsFor(req.headers, account),
+      serverInfo: { name: "notefeed", version: runningVersion().version }, // the instance's version (#306)
+      instructions: "",
+      log: () => {}, // guard() has logged it, without what the message may hold
+      maxBytes: MAX_REQUEST_BYTES,
+    },
+    { actor: "", person: account ?? "", clientId: "", base: publicUrl(req.headers) },
+  );
 
 // The tools that act as the client's account (needAccount), and update_feed's arguments that only the feed's owner may send. A client
 // without a sign-in that calls one gets the sign-in challenge instead of a refusal: a 401 is what makes an MCP client open the
@@ -911,7 +914,7 @@ const rpcError = (status: number, message: string, headers?: Record<string, stri
 // DNS rebinding only when PUBLIC_URL is set; without it our host comes from the request's own Host header.
 // With accounts, a client sends Better Auth's access token (tokenGate). An instance the password locks takes the password as the
 // bearer, or, with PUBLIC_URL, a Better Auth token its OAuth login gave for the password (ADR 0062).
-async function gate(req: Request): Promise<Response | AuthInfo | undefined> {
+async function gate(req: Request): Promise<Response | Caller> {
   const origin = req.headers.get("origin");
   if (origin !== null) {
     let host: string | null = null;
@@ -922,7 +925,7 @@ async function gate(req: Request): Promise<Response | AuthInfo | undefined> {
   }
   const auth = oauthAuth();
   if (auth && accountsOn()) return tokenGate(req, auth);
-  if (!locked()) return undefined; // an open instance without accounts: anyone may call
+  if (!locked()) return {}; // an open instance without accounts: anyone may call
   // A JWT is never a password guess: it goes to Better Auth's check, and no failed attempt is counted. The password itself may look
   // like one (two dots), so it is compared first.
   const bearer = bearerOf(req.headers.get("authorization"));
@@ -934,38 +937,33 @@ async function gate(req: Request): Promise<Response | AuthInfo | undefined> {
     if (e instanceof AuthError) return rpcError(401, e.message, { "www-authenticate": auth ? `Bearer ${resourceMetadata(req)}` : 'Bearer realm="notefeed"' });
     throw e;
   }
-  return { token: "", clientId: "password", scopes: [] };
+  return {};
 }
 
 const resourceMetadata = (req: Request) => `resource_metadata="${publicUrl(req.headers)}/.well-known/oauth-protected-resource/mcp"`;
 
-// Better Auth's MCP check (signature, issuer, audience /mcp, expiry) answers a missing or bad token with its 401 and the protected
-// resource's metadata (ADR 0062). With accounts, a token must name an account that may still be signed in (a client-only token names
-// none), checked on every request as a browser session is (ADR 0056), and an open instance lets a client without a token in, as
-// no one, except into an account tool, where it gets the sign-in challenge (needsAccount). Without accounts, it must name the user that stands for the instance under its current password.
-async function tokenGate(req: Request, auth: Auth): Promise<Response | AuthInfo | undefined> {
+// Sesamcp's check (signature, issuer, audience /mcp, expiry, that the person still allows the client) answers a missing or bad token with
+// its 401 and the protected resource's metadata (ADR 0062, 0067). With accounts, a token must name an account that may still be signed in
+// (a client-only token names none), checked on every request as a browser session is (ADR 0056), and an open instance lets a client
+// without a token in, as no one, except into an account tool, where it gets the sign-in challenge (needsAccount). Without accounts, it
+// must name the user that stands for the instance under its current password.
+async function tokenGate(req: Request, auth: Auth): Promise<Response | Caller> {
   if (!req.headers.has("authorization") && !locked())
-    return (await needsAccount(req)) ? rpcError(401, "sign in with an account first", { "www-authenticate": `Bearer ${resourceMetadata(req)}` }) : undefined;
-  let claims: JWTPayload | undefined;
-  const checked = await requireMcpAuth(
+    return (await needsAccount(req)) ? rpcError(401, "sign in with an account first", { "www-authenticate": `Bearer ${resourceMetadata(req)}` }) : {};
+  const who = await authenticate(req, {
     auth,
-    (_req, c) => {
-      claims = c;
-      return new Response(null, { status: 204 });
-    },
-    { resource: mcpResource(req.headers) },
-  )(req);
-  if (!claims) return checked;
-  const sub = typeof claims.sub === "string" ? claims.sub : undefined;
-  const ok = !!sub && (accountsOn() ? await stillAllowed(sub) : sub === (await instanceUser(auth)));
-  if (!ok) return rpcError(401, "invalid token", { "www-authenticate": `Bearer error="invalid_token", ${resourceMetadata(req)}` });
-  const scope = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
-  const token = bearerOf(req.headers.get("authorization"));
-  return { token, clientId: String(claims.azp ?? "oauth"), scopes: scope, ...(accountsOn() ? { extra: { account: sub } } : {}) };
+    signIn: { baseUrl: publicUrl(req.headers) },
+    person: async (id) => ((accountsOn() ? await stillAllowed(id) : id === (await instanceUser(auth))) ? { id, email: "" } : null),
+    tools: [],
+    serverInfo: { name: "notefeed", version: "" },
+    instructions: "",
+    log: () => {}, // guard() has logged it, without what the message may hold
+  });
+  if (who instanceof Response) return who;
+  return accountsOn() ? { account: who.person } : {};
 }
 
 export async function mcpRoute(req: Request): Promise<Response> {
-  const auth = await gate(req);
-  if (auth instanceof Response) return auth;
-  return handler.fetch(req, { authInfo: auth });
+  const caller = await gate(req);
+  return caller instanceof Response ? caller : answer(req, oauthAuth(), caller);
 }

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 
 // The skills name MCP tools in backticks; a renamed or removed tool must not leave them stale.
-const tools = new Set([...readFileSync("backend/mcp.ts", "utf8").matchAll(/registerTool\(\s*"(\w+)"/g)].map((m) => m[1]));
+const tools = new Set([...readFileSync("backend/mcp.ts", "utf8").matchAll(/defineTool\(\{\s*name: "(\w+)"/g)].map((m) => m[1]));
 const dir = "plugin/skills";
 
 describe.each(readdirSync(dir))("skill %s", (name) => {

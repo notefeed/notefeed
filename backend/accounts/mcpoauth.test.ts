@@ -261,6 +261,14 @@ describe("an instance the password locks", () => {
   });
 });
 
+test("withdrawing a client's consent ends its tokens at once", async () => {
+  const { userId } = await createAccount();
+  const bearer = `Bearer ${await mcpToken(userId)}`;
+  expect((await mcpRoute(mcp(bearer))).status).toBe(200);
+  await (await accountsAuth()!.$context).adapter.deleteMany({ model: "oauthConsent", where: [{ field: "userId", value: userId }] });
+  expect((await mcpRoute(mcp(bearer))).status).toBe(401);
+});
+
 test("signing keys sealed with an earlier secret are dropped at start-up, and tokens are made again", async () => {
   const { resetFeedsForTests } = await import("../feeds");
   const { userId } = await createAccount();

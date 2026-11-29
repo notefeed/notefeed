@@ -115,8 +115,8 @@ test("signed in, an account tool runs", async () => {
 // The list the sign-in challenge reads is the list of tools that need an account: every tool whose handler calls needAccount().
 test("ACCOUNT_TOOLS names exactly the tools that call needAccount()", () => {
   const source = readFileSync("backend/mcp.ts", "utf8");
-  const blocks = source.split("s.registerTool(").slice(1);
-  const needing = blocks.filter((b) => b.includes("needAccount()")).map((b) => /^\s*"([a-z_]+)"/.exec(b)![1]);
+  const blocks = source.split("defineTool({").slice(1);
+  const needing = blocks.filter((b) => b.includes("needAccount()")).map((b) => /^\s*name: "([a-z_]+)"/.exec(b)![1]);
   expect(needing.sort()).toEqual([...ACCOUNT_TOOLS].sort());
 });
 

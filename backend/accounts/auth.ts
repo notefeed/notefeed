@@ -7,10 +7,8 @@ import Database from "better-sqlite3";
 import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
-import { jwt, username } from "better-auth/plugins";
-import { mcp } from "@better-auth/mcp";
-import { cimd } from "@better-auth/cimd";
-import { fetchClientMetadataResource } from "@better-auth/cimd/node";
+import { username } from "better-auth/plugins";
+import { DISABLED_PATHS, oauthPlugins } from "sesamcp/mcp";
 import { getMigrations } from "better-auth/db/migration";
 import { symmetricDecrypt } from "better-auth/crypto";
 import { createHmac } from "node:crypto";
@@ -67,7 +65,7 @@ function options() {
     // own createAccount (numbers.ts) on the server: the e-mail routes are outside authRoute's allow-list.
     emailAndPassword: { enabled: true, minPasswordLength: 20, maxPasswordLength: 64, autoSignIn: false },
     // The JWT plugin signs MCP access tokens; its own /token (a JWT for a browser session) is never served.
-    disabledPaths: ["/token"],
+    disabledPaths: DISABLED_PATHS,
     plugins: [
       genericOAuthPlugin(),
       username({ minUsernameLength: 16, maxUsernameLength: 16, usernameValidator: (u: string) => /^[1-9]\d{15}$/.test(u), displayUsername: false }),
@@ -79,30 +77,25 @@ function options() {
   };
 }
 
-// MCP clients sign in as an account through Better Auth's OAuth server (conventions: Better Auth, MCP; ADR 0062): tokens bound to
-// /mcp, the client's identity from its metadata document (CIMD) or, for clients that need it (claude.ai), dynamic registration. The
-// authorize page (app/[lang]/(site)/oauth/authorize) is both the login and the consent page.
+// MCP clients sign in as an account through the OAuth server Sesamcp sets up in Better Auth (conventions: Better Auth, MCP; ADR 0062, 0067):
+// tokens bound to /mcp, the client's identity from its metadata document (CIMD) or, for clients that need it (claude.ai), dynamic
+// registration. The authorize page (app/[lang]/(site)/oauth/authorize) is both the login and the consent page.
 export const MCP_SCOPES = ["openid", "offline_access"];
-function mcpPlugins() {
-  return [
-    jwt({ disableSettingJwtHeader: true }),
-    mcp({
-      resource: `${config.publicUrl()}/mcp`,
-      loginPage: "/oauth/authorize",
-      consentPage: "/oauth/authorize",
+const mcpPlugins = () =>
+  oauthPlugins({
+    baseUrl: config.publicUrl(),
+    pages: { signIn: "/oauth/authorize", consent: "/oauth/authorize" },
+    api: false,
+    provider: {
       scopes: MCP_SCOPES,
-      allowDynamicClientRegistration: true,
-      allowUnauthenticatedClientRegistration: true,
       // A client that registers loopback redirects without saying it is native (Cursor, older Claude Code) is treated as native.
       clientRegistrationDefaultApplicationType: "infer",
       // The authorize page names the client before sign-in, from the signed request (on the server; the route stays closed).
       allowPublicClientPrelogin: true,
       // A refresh token works once: no window in which a copied one gets a second answer.
       refreshTokenReuseInterval: 0,
-    }),
-    cimd({ fetchClientMetadataResource, metadataProfile: "mcp-2026-07-28" }),
-  ];
-}
+    },
+  });
 
 const build = () => betterAuth(options());
 export type Auth = ReturnType<typeof build>;
