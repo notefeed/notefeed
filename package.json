@@ -33,7 +33,7 @@
     "aws4fetch": "^1.0.20",
     "better-auth": "1.7.30",
     "better-sqlite3": "^13.2.0",
-    "creem": "1.13.0",
+    "creem": "2.3.0",
     "jose": "6.3.1",
     "kysely": "^0.29.9",
     "lucide-react": "^1.91.0",
