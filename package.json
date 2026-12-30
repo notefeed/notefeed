@@ -27,7 +27,7 @@
     "@better-auth/oauth-provider": "1.7.30",
     "@better-auth/passkey": "1.7.30",
     "@creem_io/embed": "0.3.4",
-    "@creem_io/webhook-types": "1.0.1",
+    "@creem_io/webhook-types": "2.0.0",
     "@img/sharp-wasm32": "0.35.6",
     "@modelcontextprotocol/server": "2.5.0",
     "aws4fetch": "^1.0.20",
